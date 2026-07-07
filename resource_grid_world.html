@@ -1,0 +1,504 @@
+<h2 style="position:absolute;left:-9999px;" class="sr-only">A small civilization simulation: units forage a regenerating resource grid, starve or reproduce based on stored energy, and dense clusters of units grow into settlements with their own stockpiles.</h2>
+
+<div style="display:flex; align-items:center; gap:8px; margin-bottom:8px; flex-wrap:wrap;">
+  <button id="play-btn" style="font-weight:500;">play</button>
+  <button id="step-btn">step once</button>
+  <button id="reset-btn">reset (seed)</button>
+  <button id="new-seed-btn">new seed</button>
+  <label style="font-size:12px; color:var(--text-secondary); display:flex; align-items:center; gap:4px;">
+    seed
+    <input id="seed-input" type="number" step="1" style="width:110px;">
+  </label>
+  <label style="font-size:12px; color:var(--text-secondary); display:flex; align-items:center; gap:4px;">
+    speed
+    <input id="speed-slider" type="range" min="1" max="30" step="1" value="8" style="width:80px;">
+    <span id="speed-val">8/s</span>
+  </label>
+  <span id="event-badge" style="font-size:12px; font-weight:600;"></span>
+  <span style="font-size:13px; color:var(--text-secondary); margin-left:auto;" id="stats"></span>
+</div>
+
+<div style="display:flex; align-items:center; gap:14px; margin-bottom:12px; flex-wrap:wrap; font-size:12px; color:var(--text-secondary);">
+  <label style="display:flex; align-items:center; gap:4px;">consume/tick
+    <input id="consume-slider" type="range" min="0.5" max="10" step="0.5" value="3" style="width:80px;">
+    <span id="consume-val">3</span>
+  </label>
+  <label style="display:flex; align-items:center; gap:4px;">birth threshold
+    <input id="birth-slider" type="range" min="10" max="100" step="5" value="40" style="width:80px;">
+    <span id="birth-val">40</span>
+  </label>
+  <label style="display:flex; align-items:center; gap:4px;">sight radius
+    <input id="sight-slider" type="range" min="1" max="8" step="1" value="4" style="width:80px;">
+    <span id="sight-val">4</span>
+  </label>
+  <label style="display:flex; align-items:center; gap:4px;">start pop
+    <input id="pop-slider" type="range" min="5" max="150" step="5" value="30" style="width:80px;">
+    <span id="pop-val">30</span>
+  </label>
+  <label style="display:flex; align-items:center; gap:4px;">regen rate
+    <input id="regen-slider" type="range" min="0.1" max="2" step="0.1" value="0.6" style="width:80px;">
+    <span id="regen-val">0.6</span>
+  </label>
+</div>
+
+<canvas id="grid-canvas" width="640" height="416" style="width:100%; height:auto; display:block; border-radius:12px; cursor:pointer;"></canvas>
+
+<div style="font-size:13px; color:var(--text-secondary); margin-top:10px;">
+  tiles = resource fullness. dots = units (hotter color = more stored energy, bigger = older). squares = settlements (bigger = more population). click a tile to deplete it like a unit grazing there.
+</div>
+
+<script>
+(function(){
+  var canvas = document.getElementById('grid-canvas');
+  var ctx = canvas.getContext('2d');
+  var cols = 20, rows = 13, cell = 32;
+  var W = canvas.width, H = canvas.height;
+  var statsEl = document.getElementById('stats');
+  var eventBadgeEl = document.getElementById('event-badge');
+  var playing = false;
+  var timer = null;
+  var ticksPerSec = 8;
+
+  var capacity = [];
+  var value = [];
+  var units = [];
+  var settlements = [];
+  var tickCount = 0;
+  var rand = Math.random;
+  var seed = 1;
+
+  var eventMultiplier = 1;
+  var eventTicksLeft = 0;
+  var nextEventAt = 0;
+  var currentEventLabel = '';
+
+  var params = {
+    consume: 3,
+    birthThreshold: 40,
+    sight: 4,
+    startPop: 30,
+    regen: 0.6
+  };
+
+  var SETTLEMENT_RADIUS = 2.2;
+  var SETTLEMENT_BLOCK = 2;
+  var SETTLEMENT_DENSITY = 6;
+  var SETTLEMENT_FORM_TICKS = 25;
+  var SETTLEMENT_PROD_PER_CAP = 0.5;
+  var CONFLICT_POP_RATIO = 1.5;
+  var CONFLICT_DRAIN = 0.8;
+  var EVENT_MIN_INTERVAL = 100, EVENT_MAX_INTERVAL = 220;
+  var EVENT_DURATION_MIN = 20, EVENT_DURATION_MAX = 50;
+  var DROUGHT_MULT = 0.3, BLOOM_MULT = 1.8;
+  var MAX_UNITS = 1200;
+
+  function mulberry32(a){
+    return function(){
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function clamp(v, lo, hi){ return Math.max(lo, Math.min(hi, v)); }
+
+  function buildMap(){
+    var centers = [];
+    var numPatches = 5 + Math.floor(rand()*3);
+    for (var i=0;i<numPatches;i++){
+      centers.push({
+        cx: rand()*cols,
+        cy: rand()*rows,
+        r: 2 + rand()*2.5,
+        peak: 65 + rand()*35
+      });
+    }
+    capacity = [];
+    value = [];
+    for (var y=0;y<rows;y++){
+      var capRow = [], valRow = [];
+      for (var x=0;x<cols;x++){
+        var cap = 12;
+        for (var c=0;c<centers.length;c++){
+          var ce = centers[c];
+          var dx = x-ce.cx, dy = y-ce.cy;
+          var d2 = dx*dx+dy*dy;
+          var contrib = ce.peak * Math.exp(-d2/(2*ce.r*ce.r));
+          if (contrib > cap) cap = contrib;
+        }
+        cap = Math.min(100, cap);
+        capRow.push(cap);
+        valRow.push(cap);
+      }
+      capacity.push(capRow);
+      value.push(valRow);
+    }
+  }
+
+  function buildWorld(useSeed){
+    seed = useSeed >>> 0;
+    rand = mulberry32(seed);
+    buildMap();
+    units = [];
+    settlements = [];
+    tickCount = 0;
+    eventMultiplier = 1;
+    eventTicksLeft = 0;
+    currentEventLabel = '';
+    nextEventAt = EVENT_MIN_INTERVAL + Math.floor(rand()*(EVENT_MAX_INTERVAL-EVENT_MIN_INTERVAL));
+    for (var i=0;i<params.startPop;i++){
+      var x = Math.floor(rand()*cols), y = Math.floor(rand()*rows);
+      units.push({
+        x:x, y:y,
+        energy: params.birthThreshold*0.4,
+        age:0,
+        clusterStreak:0,
+        jx:(rand()-0.5)*16,
+        jy:(rand()-0.5)*16
+      });
+    }
+    render();
+  }
+
+  function lerp(a,b,t){ return a + (b-a)*t; }
+
+  function colorFor(ratio){
+    var lowR=230, lowG=228, lowB=214;
+    var highR=27, highG=110, highB=64;
+    var r = Math.round(lerp(lowR, highR, ratio));
+    var g = Math.round(lerp(lowG, highG, ratio));
+    var b = Math.round(lerp(lowB, highB, ratio));
+    return 'rgb('+r+','+g+','+b+')';
+  }
+
+  function unitColor(ratio){
+    var lowR=255, lowG=241, lowB=168;
+    var highR=178, highG=24, highB=24;
+    var r = Math.round(lerp(lowR, highR, ratio));
+    var g = Math.round(lerp(lowG, highG, ratio));
+    var b = Math.round(lerp(lowB, highB, ratio));
+    return 'rgb('+r+','+g+','+b+')';
+  }
+
+  function render(){
+    for (var y=0;y<rows;y++){
+      for (var x=0;x<cols;x++){
+        var cap = capacity[y][x];
+        var val = value[y][x];
+        var ratio = cap > 0 ? val/cap : 0;
+        ctx.fillStyle = colorFor(ratio);
+        ctx.fillRect(x*cell, y*cell, cell, cell);
+        ctx.strokeStyle = 'rgba(0,0,0,0.06)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x*cell+0.5, y*cell+0.5, cell-1, cell-1);
+      }
+    }
+
+    for (var s=0;s<settlements.length;s++){
+      var st = settlements[s];
+      var size = clamp(10 + st.population*0.6, 10, 26);
+      var cx = st.x*cell, cy = st.y*cell;
+      ctx.fillStyle = 'rgba(140,80,24,0.92)';
+      ctx.strokeStyle = 'rgba(70,38,10,0.9)';
+      ctx.lineWidth = 1.5;
+      ctx.fillRect(cx-size/2, cy-size/2, size, size);
+      ctx.strokeRect(cx-size/2, cy-size/2, size, size);
+      if (size >= 15){
+        ctx.fillStyle = '#fff';
+        ctx.font = 'bold 10px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(Math.round(st.population), cx, cy+1);
+      }
+    }
+
+    for (var i=0;i<units.length;i++){
+      var u = units[i];
+      var ratio = clamp(u.energy/params.birthThreshold, 0, 1);
+      var radius = 2 + Math.min(2, u.age/200);
+      var px = u.x*cell + cell/2 + u.jx;
+      var py = u.y*cell + cell/2 + u.jy;
+      ctx.beginPath();
+      ctx.arc(px, py, radius, 0, Math.PI*2);
+      ctx.fillStyle = unitColor(ratio);
+      ctx.fill();
+    }
+
+    var gridTotal = 0, capTotal = 0;
+    for (var yy=0;yy<rows;yy++){
+      for (var xx=0;xx<cols;xx++){
+        gridTotal += value[yy][xx];
+        capTotal += capacity[yy][xx];
+      }
+    }
+    var settlementPop = 0, settlementStock = 0;
+    for (var s2=0;s2<settlements.length;s2++){
+      settlementPop += settlements[s2].population;
+      settlementStock += settlements[s2].stockpile;
+    }
+    var totalPop = units.length + settlementPop;
+    var totalResource = gridTotal + settlementStock;
+    statsEl.textContent = 'tick ' + tickCount + '  |  pop ' + totalPop +
+      '  |  settlements ' + settlements.length +
+      '  |  resource ' + Math.round(totalResource) + '/' + Math.round(capTotal);
+
+    if (eventTicksLeft > 0){
+      eventBadgeEl.textContent = currentEventLabel === 'drought' ? 'drought' : 'bloom';
+      eventBadgeEl.style.color = currentEventLabel === 'drought' ? '#b21818' : '#1b6e40';
+    } else {
+      eventBadgeEl.textContent = '';
+    }
+  }
+
+  function regenGrid(){
+    var rate = params.regen * eventMultiplier;
+    for (var y=0;y<rows;y++){
+      for (var x=0;x<cols;x++){
+        var cap = capacity[y][x];
+        value[y][x] = Math.min(cap, value[y][x] + rate);
+      }
+    }
+  }
+
+  function applyEvents(){
+    if (eventTicksLeft > 0){
+      eventTicksLeft--;
+      if (eventTicksLeft <= 0){
+        eventMultiplier = 1;
+        currentEventLabel = '';
+        nextEventAt = tickCount + EVENT_MIN_INTERVAL + Math.floor(rand()*(EVENT_MAX_INTERVAL-EVENT_MIN_INTERVAL));
+      }
+      return;
+    }
+    if (tickCount >= nextEventAt){
+      var isDrought = rand() < 0.5;
+      eventMultiplier = isDrought ? DROUGHT_MULT : BLOOM_MULT;
+      currentEventLabel = isDrought ? 'drought' : 'bloom';
+      eventTicksLeft = EVENT_DURATION_MIN + Math.floor(rand()*(EVENT_DURATION_MAX-EVENT_DURATION_MIN));
+    }
+  }
+
+  function updateUnits(){
+    var n = units.length;
+    for (var i=n-1;i>=0;i--){
+      var u = units[i];
+      u.age++;
+
+      var consume = Math.min(value[u.y][u.x], params.consume);
+      u.energy += consume;
+      value[u.y][u.x] -= consume;
+
+      if (value[u.y][u.x] < params.consume*1.5){
+        var r = params.sight;
+        var bestX = u.x, bestY = u.y, bestVal = value[u.y][u.x];
+        for (var dy=-r; dy<=r; dy++){
+          for (var dx=-r; dx<=r; dx++){
+            if (dx*dx+dy*dy > r*r) continue;
+            var nx = u.x+dx, ny = u.y+dy;
+            if (nx<0||nx>=cols||ny<0||ny>=rows) continue;
+            var v = value[ny][nx];
+            if (v > bestVal){ bestVal = v; bestX = nx; bestY = ny; }
+          }
+        }
+        if (bestX !== u.x || bestY !== u.y){
+          u.x += Math.sign(bestX-u.x);
+          u.y += Math.sign(bestY-u.y);
+        }
+      }
+
+      if (u.energy <= 0){
+        units.splice(i,1);
+        continue;
+      }
+
+      if (u.energy >= params.birthThreshold && units.length < MAX_UNITS){
+        var half = u.energy/2;
+        u.energy = half;
+        var nx2 = clamp(u.x + (Math.floor(rand()*3)-1), 0, cols-1);
+        var ny2 = clamp(u.y + (Math.floor(rand()*3)-1), 0, rows-1);
+        units.push({
+          x:nx2, y:ny2, energy:half, age:0, clusterStreak:0,
+          jx:(rand()-0.5)*16, jy:(rand()-0.5)*16
+        });
+      }
+    }
+  }
+
+  function formSettlementAt(cx, cy){
+    for (var s=0;s<settlements.length;s++){
+      var st = settlements[s];
+      var d = Math.hypot(st.x-cx, st.y-cy);
+      if (d < st.radius + SETTLEMENT_RADIUS){
+        absorbUnitsInto(st, cx, cy);
+        return;
+      }
+    }
+    var newSettlement = {x:cx, y:cy, radius:SETTLEMENT_RADIUS, population:0, stockpile:0};
+    absorbUnitsInto(newSettlement, cx, cy);
+    settlements.push(newSettlement);
+  }
+
+  function absorbUnitsInto(settlement, cx, cy){
+    for (var i=units.length-1;i>=0;i--){
+      var u = units[i];
+      if (Math.hypot(u.x-cx, u.y-cy) <= SETTLEMENT_RADIUS){
+        settlement.population++;
+        settlement.stockpile += u.energy;
+        units.splice(i,1);
+      }
+    }
+  }
+
+  function updateSettlementFormation(){
+    var blocks = {};
+    for (var i=0;i<units.length;i++){
+      var u = units[i];
+      var bx = Math.floor(u.x/SETTLEMENT_BLOCK), by = Math.floor(u.y/SETTLEMENT_BLOCK);
+      var key = bx+','+by;
+      if (!blocks[key]) blocks[key] = [];
+      blocks[key].push(i);
+    }
+    var r2 = SETTLEMENT_RADIUS*SETTLEMENT_RADIUS;
+    var triggers = [];
+    for (var i2=0;i2<units.length;i2++){
+      var u2 = units[i2];
+      var bx2 = Math.floor(u2.x/SETTLEMENT_BLOCK), by2 = Math.floor(u2.y/SETTLEMENT_BLOCK);
+      var neighborCount = 0;
+      for (var dby=-1; dby<=1; dby++){
+        for (var dbx=-1; dbx<=1; dbx++){
+          var arr = blocks[(bx2+dbx)+','+(by2+dby)];
+          if (!arr) continue;
+          for (var k=0;k<arr.length;k++){
+            var oi = arr[k];
+            if (oi===i2) continue;
+            var ou = units[oi];
+            var dx = ou.x-u2.x, dy = ou.y-u2.y;
+            if (dx*dx+dy*dy <= r2) neighborCount++;
+          }
+        }
+      }
+      if (neighborCount >= SETTLEMENT_DENSITY-1){
+        u2.clusterStreak = (u2.clusterStreak||0) + 1;
+      } else {
+        u2.clusterStreak = Math.max(0, (u2.clusterStreak||0) - 1);
+      }
+      if (u2.clusterStreak >= SETTLEMENT_FORM_TICKS){
+        triggers.push({x:u2.x, y:u2.y});
+        u2.clusterStreak = 0;
+      }
+    }
+    for (var t=0;t<triggers.length;t++){
+      formSettlementAt(triggers[t].x, triggers[t].y);
+    }
+  }
+
+  function updateSettlements(){
+    for (var i=settlements.length-1;i>=0;i--){
+      var st = settlements[i];
+      st.stockpile += SETTLEMENT_PROD_PER_CAP * st.population;
+      st.stockpile -= params.consume * st.population;
+      if (st.stockpile < 0){
+        var loss = Math.min(st.population, Math.ceil(-st.stockpile / Math.max(1,params.consume)));
+        st.population = Math.max(0, st.population - loss);
+        st.stockpile = 0;
+      }
+      if (st.population > 0 && st.stockpile/st.population >= params.birthThreshold){
+        st.population++;
+        st.stockpile -= params.birthThreshold*0.5;
+      }
+      if (st.population <= 0){
+        settlements.splice(i,1);
+      }
+    }
+  }
+
+  function updateConflicts(){
+    for (var i=0;i<settlements.length;i++){
+      for (var j=0;j<settlements.length;j++){
+        if (i===j) continue;
+        var a = settlements[i], b = settlements[j];
+        var d = Math.hypot(a.x-b.x, a.y-b.y);
+        if (d < a.radius+b.radius && a.population > b.population*CONFLICT_POP_RATIO){
+          var drain = Math.min(b.stockpile, CONFLICT_DRAIN);
+          b.stockpile -= drain;
+          a.stockpile += drain;
+        }
+      }
+    }
+  }
+
+  function tick(){
+    tickCount++;
+    applyEvents();
+    regenGrid();
+    updateUnits();
+    updateSettlementFormation();
+    updateSettlements();
+    updateConflicts();
+    render();
+  }
+
+  function setPlaying(on){
+    playing = on;
+    document.getElementById('play-btn').textContent = playing ? 'pause' : 'play';
+    if (timer) { clearInterval(timer); timer = null; }
+    if (playing) timer = setInterval(tick, 1000/ticksPerSec);
+  }
+
+  canvas.addEventListener('click', function(e){
+    var rect = canvas.getBoundingClientRect();
+    var scaleX = W / rect.width;
+    var scaleY = H / rect.height;
+    var px = (e.clientX - rect.left) * scaleX;
+    var py = (e.clientY - rect.top) * scaleY;
+    var cx = Math.floor(px / cell);
+    var cy = Math.floor(py / cell);
+    if (cx>=0 && cx<cols && cy>=0 && cy<rows){
+      value[cy][cx] = Math.max(0, value[cy][cx] - 18);
+      render();
+    }
+  });
+
+  document.getElementById('play-btn').addEventListener('click', function(){ setPlaying(!playing); });
+  document.getElementById('step-btn').addEventListener('click', tick);
+  document.getElementById('reset-btn').addEventListener('click', function(){
+    setPlaying(false);
+    buildWorld(Number(seedInput.value) || 1);
+  });
+  document.getElementById('new-seed-btn').addEventListener('click', function(){
+    setPlaying(false);
+    var s = Math.floor(Math.random()*4294967295);
+    seedInput.value = s;
+    buildWorld(s);
+  });
+
+  var seedInput = document.getElementById('seed-input');
+  var speedSlider = document.getElementById('speed-slider');
+  var speedVal = document.getElementById('speed-val');
+  speedSlider.addEventListener('input', function(){
+    ticksPerSec = Number(speedSlider.value);
+    speedVal.textContent = ticksPerSec + '/s';
+    if (playing) setPlaying(true);
+  });
+
+  function bindParam(sliderId, valId, key, decimals){
+    var slider = document.getElementById(sliderId);
+    var valEl = document.getElementById(valId);
+    slider.addEventListener('input', function(){
+      var v = Number(slider.value);
+      params[key] = v;
+      valEl.textContent = decimals ? v.toFixed(decimals) : v;
+    });
+  }
+  bindParam('consume-slider', 'consume-val', 'consume', 1);
+  bindParam('birth-slider', 'birth-val', 'birthThreshold', 0);
+  bindParam('sight-slider', 'sight-val', 'sight', 0);
+  bindParam('pop-slider', 'pop-val', 'startPop', 0);
+  bindParam('regen-slider', 'regen-val', 'regen', 1);
+
+  var initialSeed = Math.floor(Math.random()*4294967295);
+  seedInput.value = initialSeed;
+  buildWorld(initialSeed);
+})();
+</script>
